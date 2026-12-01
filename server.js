@@ -13,6 +13,35 @@ const io = new Server(server, {
 app.use(cors());
 app.use(express.json());
 
+// 주요 게임 데이터 변경을 접속 중인 클라이언트에 알림
+app.use((req, res, next) => {
+  res.on("finish", () => {
+    if (req.method === "GET" || res.statusCode < 200 || res.statusCode >= 300) {
+      return;
+    }
+
+    const path = req.path || "";
+    const shouldNotify =
+      path.startsWith("/api/trade/") ||
+      path.startsWith("/api/bosses/") ||
+      path.startsWith("/api/queue") ||
+      path.startsWith("/api/challenge") ||
+      path.startsWith("/api/cancel") ||
+      path.startsWith("/api/guilds/") ||
+      path.startsWith("/api/daily-quests/");
+
+    if (shouldNotify) {
+      io.emit("server:update", {
+        path,
+        method: req.method,
+        time: Date.now()
+      });
+    }
+  });
+
+  next();
+});
+
 if (!process.env.DATABASE_URL) {
   console.error("DATABASE_URL 환경 변수가 설정되지 않았어.");
   process.exit(1);
@@ -1224,7 +1253,6 @@ app.post("/api/bosses/:bossId/attack", async (req, res) => {
         0,
         Number(playerStatus[turnsKey] || 0)
       );
-
       if (turns > 0) {
         statusDamage += safeBigInt(
           playerStatus[damageKey] || 0
@@ -2227,26 +2255,238 @@ app.get("/api/health", async (req, res) => {
   }
 });
 
-// 실시간 채팅
+// ======================================================
+// 실시간 온라인 시스템
+// ======================================================
+
+const onlinePlayers = new Map();
+
+function getOnlinePlayerList() {
+  return Array.from(onlinePlayers.values()).map(entry => ({
+    playerId: entry.player.id,
+    name: entry.player.name,
+    heroName: entry.player.heroName || "",
+    rank: entry.player.rank,
+    power: String(entry.player.power || "0")
+  }));
+}
+
+function broadcastPresence() {
+  io.emit("presence:list", getOnlinePlayerList());
+}
+
+function removeSocketFromPlayer(socket) {
+  const playerId = socket.data.playerId;
+  if (!playerId) return;
+
+  const entry = onlinePlayers.get(playerId);
+
+  if (entry) {
+    entry.sockets.delete(socket.id);
+
+    if (entry.sockets.size === 0) {
+      onlinePlayers.delete(playerId);
+    }
+  }
+
+  socket.data.playerId = null;
+}
+
 io.on("connection", socket => {
-  console.log("사용자 접속:", socket.id);
+  console.log("실시간 접속:", socket.id);
 
-  socket.on("chat message", message => {
-    if (typeof message !== "string") return;
+  // 등록된 플레이어만 실시간 채팅 및 온라인 목록에 참여
+  socket.on("player:identify", async data => {
+    try {
+      const playerId = String(data?.playerId || "").trim();
 
-    const cleanMessage = message.trim().slice(0, 200);
+      if (!playerId || playerId.length > 150) {
+        socket.emit("realtime:error", {
+          message: "잘못된 플레이어 ID야."
+        });
+        return;
+      }
 
-    if (!cleanMessage) return;
+      const player = await getPlayer(playerId);
 
-    io.emit("chat message", {
-      id: socket.id,
-      message: cleanMessage,
-      time: new Date().toISOString()
-    });
+      if (!player) {
+        socket.emit("realtime:error", {
+          message: "등록된 플레이어를 찾을 수 없어."
+        });
+        return;
+      }
+
+      removeSocketFromPlayer(socket);
+      socket.data.playerId = playerId;
+      await socket.join(`player:${playerId}`);
+
+      let entry = onlinePlayers.get(playerId);
+
+      if (!entry) {
+        entry = {
+          player,
+          sockets: new Set()
+        };
+        onlinePlayers.set(playerId, entry);
+      } else {
+        entry.player = player;
+      }
+
+      entry.sockets.add(socket.id);
+      socket.emit("presence:list", getOnlinePlayerList());
+      broadcastPresence();
+
+      console.log(
+        "온라인 등록:",
+        player.name,
+        player.heroName,
+        playerId
+      );
+    } catch (error) {
+      console.error("실시간 플레이어 인증 오류:", error);
+      socket.emit("realtime:error", {
+        message: "온라인 등록에 실패했어."
+      });
+    }
+  });
+
+  // 공용 채팅
+  socket.on("chat:public", async data => {
+    try {
+      const playerId = socket.data.playerId;
+      if (!playerId) return;
+
+      const entry = onlinePlayers.get(playerId);
+      if (!entry) return;
+
+      const message = String(data?.message || "")
+        .trim()
+        .slice(0, 300);
+
+      if (!message) return;
+
+      io.emit("chat:public", {
+        playerId,
+        name: entry.player.name,
+        heroName: entry.player.heroName || "",
+        message,
+        time: new Date().toISOString()
+      });
+    } catch (error) {
+      console.error("공용 채팅 오류:", error);
+    }
+  });
+
+  // 비밀 채팅: 플레이어 고유 ID로 전달
+  socket.on("chat:private", async (data, callback) => {
+    const reply = typeof callback === "function"
+      ? callback
+      : () => {};
+
+    try {
+      const senderId = socket.data.playerId;
+
+      if (!senderId) {
+        return reply({
+          success: false,
+          message: "먼저 온라인 서버에 접속해 줘."
+        });
+      }
+
+      const senderEntry = onlinePlayers.get(senderId);
+
+      if (!senderEntry) {
+        return reply({
+          success: false,
+          message: "보내는 플레이어 정보를 찾을 수 없어."
+        });
+      }
+
+      const recipients = Array.isArray(data?.toPlayerIds)
+        ? [...new Set(
+            data.toPlayerIds
+              .map(id => String(id).trim())
+              .filter(Boolean)
+          )].slice(0, 20)
+        : [];
+
+      const message = String(data?.message || "")
+        .trim()
+        .slice(0, 300);
+
+      if (recipients.length === 0) {
+        return reply({
+          success: false,
+          message: "받는 플레이어 ID를 입력해 줘."
+        });
+      }
+
+      if (!message) {
+        return reply({
+          success: false,
+          message: "메시지를 입력해 줘."
+        });
+      }
+
+      const deliveredIds = [];
+
+      for (const targetId of recipients) {
+        if (targetId === senderId) continue;
+
+        const target = onlinePlayers.get(targetId);
+        if (!target || target.sockets.size === 0) continue;
+
+        const packet = {
+          playerId: senderId,
+          fromPlayerId: senderId,
+          toPlayerId: targetId,
+          name: senderEntry.player.name,
+          heroName: senderEntry.player.heroName || "",
+          message,
+          time: new Date().toISOString()
+        };
+
+        io.to(`player:${targetId}`).emit("chat:private", packet);
+        deliveredIds.push(targetId);
+      }
+
+      if (deliveredIds.length === 0) {
+        return reply({
+          success: false,
+          message: "받는 플레이어가 온라인 상태가 아니야."
+        });
+      }
+
+      // 보낸 사람에게도 메시지를 한 번 표시
+      const senderPacket = {
+        playerId: senderId,
+        fromPlayerId: senderId,
+        toPlayerId: deliveredIds.join(","),
+        name: senderEntry.player.name,
+        heroName: senderEntry.player.heroName || "",
+        message,
+        time: new Date().toISOString()
+      };
+
+      io.to(`player:${senderId}`).emit("chat:private", senderPacket);
+
+      reply({
+        success: true,
+        delivered: deliveredIds.length
+      });
+    } catch (error) {
+      console.error("비밀 채팅 오류:", error);
+      reply({
+        success: false,
+        message: "비밀 채팅 전송 중 오류가 발생했어."
+      });
+    }
   });
 
   socket.on("disconnect", () => {
-    console.log("사용자 접속 종료:", socket.id);
+    removeSocketFromPlayer(socket);
+    broadcastPresence();
+    console.log("실시간 접속 종료:", socket.id);
   });
 });
 
@@ -2267,5 +2507,3 @@ async function startServer() {
     process.exit(1);
   }
 }
-
-startServer();
