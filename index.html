@@ -957,29 +957,138 @@ function sendPrivateMessage(){
     else input.value='';
   });
 }
+// 설정된 Render 서버에서 Socket.IO 클라이언트를 불러옴
+let socketClientPromise = null;
+
+function loadSocketClient(){
+  if(typeof io === 'function')return Promise.resolve();
+  if(socketClientPromise)return socketClientPromise;
+
+  socketClientPromise = new Promise((resolve,reject)=>{
+    const script=document.createElement('script');
+    script.src=apiBase+'/socket.io/socket.io.js';
+    script.async=true;
+
+    script.onload=()=>{
+      if(typeof io === 'function')resolve();
+      else{
+        socketClientPromise=null;
+        reject(new Error('Socket.IO 라이브러리를 불러오지 못했어.'));
+      }
+    };
+
+    script.onerror=()=>{
+      socketClientPromise=null;
+      reject(new Error('실시간 서버 라이브러리 연결에 실패했어.'));
+    };
+
+    document.head.appendChild(script);
+  });
+
+  return socketClientPromise;
+}
+
 function connectRealtime(){
-  if(typeof io!=='function')return;
-  if(liveSocket){liveSocket.disconnect();liveSocket=null;}
-  liveSocket=io(apiBase,{transports:['websocket','polling'],reconnection:true});
+  if(typeof io!=='function'){
+    console.error('Socket.IO 라이브러리가 없어.');
+    return;
+  }
+
+  if(liveSocket){
+    liveSocket.disconnect();
+    liveSocket=null;
+  }
+
+  liveSocket=io(apiBase,{
+    transports:['websocket','polling'],
+    reconnection:true,
+    reconnectionAttempts:Infinity,
+    reconnectionDelay:1000,
+    reconnectionDelayMax:5000
+  });
+
   liveSocket.on('connect',()=>{
-    if(game.playerId)liveSocket.emit('player:identify',{playerId:game.playerId});
+    if(game.playerId){
+      liveSocket.emit('player:identify',{playerId:game.playerId});
+    }
     $('netState').textContent='서버 API 및 실시간 연결됨';
   });
-  liveSocket.on('disconnect',()=>{$('netState').textContent='실시간 재연결 중';});
-  liveSocket.on('realtime:error',e=>console.warn(e?.message||'실시간 인증 오류'));
-  liveSocket.on('presence:list',list=>{
-    const el=$('onlinePlayers'); if(!el)return;
-    el.replaceChildren();
-    if(!list.length){el.textContent='현재 온라인 플레이어가 없어.';return;}
-    for(const p of list){const row=document.createElement('div');row.textContent=`${p.name} / ${p.heroName} · ID: ${p.playerId}`;el.appendChild(row);}
+
+  liveSocket.on('disconnect',()=>{
+    $('netState').textContent='실시간 재연결 중';
   });
-  liveSocket.on('chat:public',p=>appendChatMessage('publicMessages',p));
-  liveSocket.on('chat:private',p=>appendChatMessage('privateMessages',p,true));
+
+  liveSocket.on('connect_error',error=>{
+    console.error('실시간 연결 오류:',error.message);
+    $('netState').textContent='실시간 서버 연결 실패';
+  });
+
+  liveSocket.on('realtime:error',e=>{
+    console.warn(e?.message||'실시간 인증 오류');
+  });
+
+  liveSocket.on('presence:list',list=>{
+    const el=$('onlinePlayers');
+    if(!el)return;
+
+    el.replaceChildren();
+
+    if(!Array.isArray(list)||!list.length){
+      el.textContent='현재 온라인 플레이어가 없어.';
+      return;
+    }
+
+    for(const p of list){
+      const row=document.createElement('div');
+      row.textContent=`${p.name} / ${p.heroName} · ID: ${p.playerId}`;
+      el.appendChild(row);
+    }
+  });
+
+  liveSocket.on('chat:public',p=>{
+    appendChatMessage('publicMessages',p);
+  });
+
+  liveSocket.on('chat:private',p=>{
+    if(
+      p.toPlayerId===game.playerId ||
+      p.toPlayerId?.split(',').includes(game.playerId) ||
+      p.fromPlayerId===game.playerId
+    ){
+      appendChatMessage('privateMessages',p,true);
+    }
+  });
+
   liveSocket.on('server:update',event=>{
     const path=event?.path||'';
-    if(path.includes('/trade/')){loadTradeInbox();if(activeTradeId)refreshTradeRoom();}
-    if(path.includes('/pvp/')){loadRanking();}
-    if(path.includes('/boss/')){renderBossPreview();if(selectedBossId)renderBossBattle();}
+
+    if(path.includes('/trade/')){
+      loadTradeInbox();
+      if(activeTradeId)refreshTradeRoom();
+    }
+
+    if(
+      path.includes('/pvp/') ||
+      path.includes('/api/queue') ||
+      path.includes('/api/challenge') ||
+      path.includes('/api/cancel')
+    ){
+      loadRanking();
+    }
+
+    if(path.includes('/bosses/')){
+      renderBossPreview();
+      if(selectedBossId)renderBossBattle();
+    }
+
+    if(path.includes('/guilds/')){
+      loadGuilds();
+      loadMyGuild();
+    }
+
+    if(path.includes('/daily-quests/')){
+      loadDailyQuests();
+    }
   });
 }
 
@@ -1846,7 +1955,13 @@ async function connectServer(){
       stats:Object.fromEntries(Object.entries(gearStats(h)).map(([k,v])=>[k,String(v)]))
     });
 
-    connectRealtime();
+    try{
+      await loadSocketClient();
+      connectRealtime();
+    }catch(socketError){
+      console.error('실시간 연결 준비 실패:',socketError);
+      $('netState').textContent='서버 API 연결됨 · 실시간 연결 실패';
+    }
     $('netState').textContent='서버 API 연결됨 · 실시간 연결 중';
     $('queueText').textContent='서버에 접속했어. 대전 상대를 찾을 수 있어.';
     loadRanking();
